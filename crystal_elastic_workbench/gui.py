@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -1744,8 +1747,38 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, title, str(exc))
 
 
-def main() -> int:
-    app = QApplication.instance() or QApplication([])
+def main(argv: list[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if argv is not None or any(
+        a == "--no-gpu" or a == "--check-backend" or a.startswith("--device")
+        for a in raw_args
+    ):
+        parser = argparse.ArgumentParser(prog="anisoscope", add_help=False)
+        parser.add_argument("--device", choices=["auto", "cpu", "cupy", "opencl"], default=None)
+        parser.add_argument("--no-gpu", action="store_true")
+        parser.add_argument("--check-backend", action="store_true")
+        known, qt_args = parser.parse_known_args(raw_args)
+        chosen = "cpu" if known.no_gpu else known.device
+        if chosen is not None:
+            os.environ["ANISOSCOPE_DEVICE"] = chosen
+        if known.check_backend:
+            from crystal_elastic_workbench.gpu_backend import get_gpu_backend
+
+            info = get_gpu_backend(chosen)
+            print(
+                json.dumps(
+                    {
+                        "backend": info.backend,
+                        "device_name": info.device_name,
+                        "supports_fp64": info.supports_fp64,
+                    }
+                )
+            )
+            return 0
+    else:
+        qt_args = []
+
+    app = QApplication.instance() or QApplication([sys.argv[0], *qt_args] if qt_args else [])
     window = MainWindow()
     window.show()
     return app.exec()

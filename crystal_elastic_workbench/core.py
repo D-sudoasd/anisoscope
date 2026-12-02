@@ -229,6 +229,10 @@ class ElasticTensor:
         strain = self.strain_from_stress_tensor(stress)
         return float(-(n @ strain @ n))
 
+    def bulk_modulus(self, direction: Iterable[float]) -> float:
+        beta = self.linear_compressibility(direction)
+        return _safe_divide(1.0, 3.0 * beta, "directional bulk modulus")
+
     def shear_modulus(self, direction: Iterable[float], transverse: Iterable[float]) -> float:
         n = normalize_vector(direction, name="direction n")
         m = normalize_vector(transverse, name="transverse direction m")
@@ -296,6 +300,8 @@ class ElasticTensor:
             return self.youngs_modulus(direction)
         if name in {"compressibility", "beta"}:
             return self.linear_compressibility(direction)
+        if name in {"bulk", "k"}:
+            return self.bulk_modulus(direction)
         if name in {"shear", "g", "poisson", "nu"}:
             mode = transverse_mode.lower()
             if mode not in {"min", "max", "mean"}:
