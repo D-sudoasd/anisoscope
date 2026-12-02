@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -179,3 +181,124 @@ def test_plane_path_and_validation_contracts():
     nan_dirs[17] = [np.nan, 1.0, 0.0]
     with pytest.raises(ValueError, match="finite"):
         evaluate_directional_properties_batch(tensor, nan_dirs, property_name="young", device="auto")
+
+
+def test_empty_single_views_singular_and_unstable_tensors(monkeypatch):
+    tensor = ElasticTensor(_anisotropic_triclinic_stiffness(), crystal_system="triclinic")
+
+    # Empty grids preserve shape and still validate parameters
+    for empty_shape in ((0, 3), (0, 5, 3)):
+        empty_dirs = np.empty(empty_shape, dtype=np.float64)
+        for dev in ("cupy", "opencl", "cpu"):
+            out = evaluate_directional_properties_batch(tensor, empty_dirs, property_name="young", device=dev)
+            assert out.shape == empty_shape[:-1]
+            assert out.dtype == np.float64
+    with pytest.raises(ValueError, match="Unsupported directional property"):
+        evaluate_directional_properties_batch(tensor, np.empty((0, 3)), property_name="bad_prop", device="auto")
+    with pytest.raises(ValueError, match="transverse_samples"):
+        evaluate_directional_properties_batch(tensor, np.empty((0, 3)), property_name="shear", transverse_samples=0)
+
+    # Single direction, 1D view, non-contiguous read-only integer array
+    raw_dirs = np.array([[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 2, 3]], dtype=np.int32)[::-2]
+    raw_dirs.setflags(write=False)
+    for dev in ("cupy", "opencl", "cpu"):
+        res_view = evaluate_directional_properties_batch(tensor, raw_dirs, property_name="shear", device=dev)
+        res_ref = evaluate_directional_properties_batch(
+            tensor, np.ascontiguousarray(raw_dirs, dtype=np.float64), property_name="shear", device="cpu"
+        )
+        assert np.allclose(res_view, res_ref, rtol=1e-12, atol=1e-13)
+        single = evaluate_directional_properties_batch(tensor, np.array([1.0, 2.0, 3.0]), property_name="young", device=dev)
+        assert single.shape == ()
+        assert float(single) == pytest.approx(tensor.youngs_modulus([1.0, 2.0, 3.0]), rel=1e-12)
+
+    # Singular stiffness matrix fails at construction; singular zero compliance fails with ValueError on all backends
+    singular_c = np.zeros((6, 6), dtype=np.float64)
+    with pytest.raises(np.linalg.LinAlgError):
+        ElasticTensor(singular_c)
+    sample_dirs = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0]], dtype=np.float64)
+    for dev in ("cupy", "opencl", "cpu"):
+        for prop in ("young", "bulk", "shear", "poisson"):
+            with pytest.raises(ValueError, match="denominator is too close to zero"):
+                evaluate_directional_properties_batch(singular_c, sample_dirs, property_name=prop, device=dev)
+
+    # Non-finite compliance matrix raises ValueError
+    nan_s = tensor.compliance_matrix.copy()
+    nan_s[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite 6x6"):
+        evaluate_directional_properties_batch(nan_s, sample_dirs, property_name="young", device="auto")
+
+    # Mechanically unstable (indefinite but invertible) cubic tensor matches across backends
+    unstable_c = np.array(
+        [
+            [100.0, 120.0, 120.0, 0.0, 0.0, 0.0],
+            [120.0, 100.0, 120.0, 0.0, 0.0, 0.0],
+            [120.0, 120.0, 100.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 50.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 50.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 50.0],
+        ],
+        dtype=np.float64,
+    )
+    unstable_tensor = ElasticTensor(unstable_c, crystal_system="cubic")
+    for prop in ("young", "compressibility", "shear", "poisson"):
+        cpu_u = evaluate_directional_properties_batch(unstable_tensor, sample_dirs, property_name=prop, device="cpu")
+        for dev in ("cupy", "opencl"):
+            if get_gpu_backend(dev).backend == dev:
+                gpu_u = evaluate_directional_properties_batch(
+                    unstable_tensor, sample_dirs, property_name=prop, device=dev
+                )
+                assert np.allclose(gpu_u, cpu_u, rtol=1e-12, atol=1e-13)
+
+    # CPU-only OpenCL platform is rejected
+    class _CPUOnlyPlatform:
+        name = "CPU OpenCL Runtime"
+
+        def get_devices(self, device_type=None):
+            if device_type is not None:
+                raise RuntimeError("No GPU")
+            return [
+                SimpleNamespace(
+                    name="CPU",
+                    vendor_id=0x1022,
+                    host_unified_memory=True,
+                    max_compute_units=32,
+                    global_mem_size=64 * 1024**3,
+                    double_fp_config=63,
+                    extensions="cl_khr_fp64",
+                )
+            ]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pyopencl",
+        SimpleNamespace(get_platforms=lambda: [_CPUOnlyPlatform()], device_type=SimpleNamespace(GPU=4)),
+    )
+    assert select_opencl_device(require_fp64=True) is None
+
+
+def test_multithreaded_gpu_opencl_and_cupy_concurrency():
+    tensor = ElasticTensor(_anisotropic_triclinic_stiffness(), crystal_system="triclinic")
+    rng = np.random.default_rng(123)
+    dirs = rng.normal(size=(512, 3))
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    props = ["young", "shear", "poisson", "bulk"]
+    refs = {
+        p: evaluate_directional_properties_batch(tensor, dirs, property_name=p, transverse_mode="min", device="cpu")
+        for p in props
+    }
+
+    def _run_one(args: tuple[int, str]) -> tuple[str, np.ndarray]:
+        idx, dev = args
+        prop = props[idx % len(props)]
+        vals = evaluate_directional_properties_batch(
+            tensor, dirs, property_name=prop, transverse_mode="min", device=dev
+        )
+        return prop, vals
+
+    for dev in ("opencl", "cupy"):
+        if get_gpu_backend(dev).backend != dev:
+            continue
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            outputs = list(pool.map(_run_one, [(i, dev) for i in range(16)]))
+        for prop, vals in outputs:
+            assert np.allclose(vals, refs[prop], rtol=1e-12, atol=1e-13)

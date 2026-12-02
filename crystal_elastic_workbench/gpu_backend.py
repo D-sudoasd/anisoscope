@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import os
+import threading
 from typing import Any
 import warnings
 
@@ -24,6 +25,10 @@ _DEVICE_OVERRIDE: ContextVar[str | None] = ContextVar("anisoscope_device_overrid
 
 _CPU_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
 _AUTO_TOKENS = frozenset({"", "1", "true", "yes", "on", "auto", "gpu"})
+_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_OPENCL_CACHE_MAX = 8
+_TRIG_CACHE_MAX = 64
+_CACHE_LOCK = threading.RLock()
 
 _PROP_CODES = {
     "young": 0,
@@ -161,10 +166,7 @@ def select_opencl_device(
                 else plat.get_devices()
             )
         except Exception:
-            try:
-                devs = plat.get_devices()
-            except Exception:
-                continue
+            continue
         for d_idx, dev in enumerate(devs):
             fp64 = _device_supports_fp64(dev)
             if require_fp64 and not fp64:
@@ -298,7 +300,7 @@ _CUDA_DIRECTIONAL_BODY = r"""
             return;
         }
         double denom = 3.0 * beta;
-        if (fabs(denom) <= 1.0e-14) {
+        if (!isfinite(denom) || fabs(denom) <= 1.0e-14) {
             *err_flag = 3;
             out_vals[gid] = 0.0 / 0.0;
             return;
@@ -315,7 +317,7 @@ _CUDA_DIRECTIONAL_BODY = r"""
                  + S[row + 3] * p3 + S[row + 4] * p4 + S[row + 5] * p5;
         }
         double axial = p0 * e[0] + p1 * e[1] + p2 * e[2] + p3 * e[3] + p4 * e[4] + p5 * e[5];
-        if (fabs(axial) <= 1.0e-14) {
+        if (!isfinite(axial) || fabs(axial) <= 1.0e-14) {
             *err_flag = 3;
             out_vals[gid] = 0.0 / 0.0;
             return;
@@ -347,8 +349,8 @@ _CUDA_DIRECTIONAL_BODY = r"""
                    + (uy * vz + uz * vy) * e[3] + (ux * vz + uz * vx) * e[4] + (ux * vy + uy * vx) * e[5];
 
         double inv_ax = 1.0 / axial;
-        double v_min = 1.0e300;
-        double v_max = -1.0e300;
+        double v_min = 0.0;
+        double v_max = 0.0;
         double v_sum = 0.0;
         for (int k = 0; k < n_samples; ++k) {
             double c = cos_psi[k];
@@ -359,8 +361,13 @@ _CUDA_DIRECTIONAL_BODY = r"""
             double inv_m2 = 1.0 / (mx * mx + my * my + mz * mz);
             double tr = (c * c * suu + s * s * svv + c * s * suv) * inv_m2;
             double val = -tr * inv_ax;
-            if (val < v_min) v_min = val;
-            if (val > v_max) v_max = val;
+            if (k == 0) {
+                v_min = val;
+                v_max = val;
+            } else {
+                if (val < v_min) v_min = val;
+                if (val > v_max) v_max = val;
+            }
             v_sum += val;
         }
         if (mode_id == 1) out_vals[gid] = v_min;
@@ -404,8 +411,8 @@ _CUDA_DIRECTIONAL_BODY = r"""
         guv += qu[a] * wv + qv[a] * wu;
     }
 
-    double v_min = 1.0e300;
-    double v_max = -1.0e300;
+    double v_min = 0.0;
+    double v_max = 0.0;
     double v_sum = 0.0;
     for (int k = 0; k < n_samples; ++k) {
         double c = cos_psi[k];
@@ -415,14 +422,19 @@ _CUDA_DIRECTIONAL_BODY = r"""
         double mz = c * uz + s * vz;
         double inv_m2 = 1.0 / (mx * mx + my * my + mz * mz);
         double eng_shear = (c * c * guu + s * s * gvv + c * s * guv) * inv_m2;
-        if (fabs(eng_shear) <= 1.0e-14) {
+        if (!isfinite(eng_shear) || fabs(eng_shear) <= 1.0e-14) {
             *err_flag = 3;
             out_vals[gid] = 0.0 / 0.0;
             return;
         }
         double val = 1.0 / eng_shear;
-        if (val < v_min) v_min = val;
-        if (val > v_max) v_max = val;
+        if (k == 0) {
+            v_min = val;
+            v_max = val;
+        } else {
+            if (val < v_min) v_min = val;
+            if (val > v_max) v_max = val;
+        }
         v_sum += val;
     }
     if (mode_id == 1) out_vals[gid] = v_min;
@@ -470,49 +482,60 @@ _OPENCL_SRC = (
 )
 
 _CUPY_KERNEL: Any = None
-_OPENCL_CACHE: dict[tuple[int, int], tuple[Any, Any, Any]] = {}
+_OPENCL_CACHE: dict[tuple[int, int], tuple[Any, Any, Any, threading.RLock]] = {}
 _TRIG_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
 
 def _get_trig_table(samples: int) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(samples, bool):
+        raise ValueError("transverse_samples must be at least 1.")
     s = int(samples)
     if s < 1:
         raise ValueError("transverse_samples must be at least 1.")
-    cached = _TRIG_CACHE.get(s)
-    if cached is not None:
-        return cached
-    angles = np.linspace(0.0, 2.0 * np.pi, s, endpoint=False, dtype=np.float64)
-    pair = (np.ascontiguousarray(np.cos(angles)), np.ascontiguousarray(np.sin(angles)))
-    _TRIG_CACHE[s] = pair
-    return pair
+    with _CACHE_LOCK:
+        cached = _TRIG_CACHE.get(s)
+        if cached is not None:
+            return cached
+        angles = np.linspace(0.0, 2.0 * np.pi, s, endpoint=False, dtype=np.float64)
+        pair = (np.ascontiguousarray(np.cos(angles)), np.ascontiguousarray(np.sin(angles)))
+        if len(_TRIG_CACHE) >= _TRIG_CACHE_MAX:
+            _TRIG_CACHE.pop(next(iter(_TRIG_CACHE)))
+        _TRIG_CACHE[s] = pair
+        return pair
 
 
 def _get_cupy_kernel() -> Any:
     global _CUPY_KERNEL
-    if _CUPY_KERNEL is not None:
+    with _CACHE_LOCK:
+        if _CUPY_KERNEL is not None:
+            return _CUPY_KERNEL
+        import cupy as cp
+
+        _CUPY_KERNEL = cp.RawKernel(_CUDA_SRC, "eval_directional_elastic_f64")
         return _CUPY_KERNEL
-    import cupy as cp
-
-    _CUPY_KERNEL = cp.RawKernel(_CUDA_SRC, "eval_directional_elastic_f64")
-    return _CUPY_KERNEL
 
 
-def _get_opencl_kernel(plat_idx: int, dev_idx: int) -> tuple[Any, Any, Any]:
+def _get_opencl_kernel(plat_idx: int, dev_idx: int) -> tuple[Any, Any, Any, threading.RLock]:
     key = (plat_idx, dev_idx)
-    if key in _OPENCL_CACHE:
-        return _OPENCL_CACHE[key]
-    import pyopencl as cl
+    with _CACHE_LOCK:
+        cached = _OPENCL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        import pyopencl as cl
 
-    plat = cl.get_platforms()[plat_idx]
-    dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
-    ctx = cl.Context([dev])
-    queue = cl.CommandQueue(ctx)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        prg = cl.Program(ctx, _OPENCL_SRC).build()
-        kern = cl.Kernel(prg, "eval_directional_elastic_f64")
-    _OPENCL_CACHE[key] = (ctx, queue, kern)
-    return ctx, queue, kern
+        plat = cl.get_platforms()[plat_idx]
+        dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
+        ctx = cl.Context([dev])
+        queue = cl.CommandQueue(ctx)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            prg = cl.Program(ctx, _OPENCL_SRC).build()
+            kern = cl.Kernel(prg, "eval_directional_elastic_f64")
+        if len(_OPENCL_CACHE) >= _OPENCL_CACHE_MAX:
+            _OPENCL_CACHE.pop(next(iter(_OPENCL_CACHE)))
+        entry = (ctx, queue, kern, threading.RLock())
+        _OPENCL_CACHE[key] = entry
+        return entry
 
 
 def _raise_for_err_flag(err_code: int, prop_id: int) -> None:
@@ -523,6 +546,26 @@ def _raise_for_err_flag(err_code: int, prop_id: int) -> None:
     if err_code == 3:
         label = _PROP_DENOM_LABELS[prop_id]
         raise ValueError(f"Cannot compute {label}; denominator is too close to zero.")
+
+
+def _transverse_basis_batch(n: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    ref = np.zeros_like(n)
+    mask = np.abs(n[:, 0]) > 0.9
+    ref[~mask, 0] = 1.0
+    ref[mask, 1] = 1.0
+    u = np.cross(n, ref)
+    u /= np.linalg.norm(u, axis=1)[:, None]
+    v = np.cross(n, u)
+    v /= np.linalg.norm(v, axis=1)[:, None]
+    return u, v
+
+
+def _reduce_transverse_mode(vals: np.ndarray, mode_id: int) -> np.ndarray:
+    if mode_id == 1:
+        return np.min(vals, axis=1)
+    if mode_id == 2:
+        return np.max(vals, axis=1)
+    return np.mean(vals, axis=1)
 
 
 def _evaluate_cpu_vectorized(
@@ -547,28 +590,20 @@ def _evaluate_cpu_vectorized(
         if prop_id == 1:
             return beta
         denom = 3.0 * beta
-        if np.any(np.abs(denom) <= 1.0e-14):
+        if np.any(~np.isfinite(denom) | (np.abs(denom) <= 1.0e-14)):
             _raise_for_err_flag(3, prop_id)
         return 1.0 / denom
 
     if prop_id in (0, 4):
         e = p @ S.T
         axial = np.einsum("ij,ij->i", p, e)
-        if np.any(np.abs(axial) <= 1.0e-14):
+        if np.any(~np.isfinite(axial) | (np.abs(axial) <= 1.0e-14)):
             _raise_for_err_flag(3, prop_id)
         if prop_id == 0:
             return 1.0 / axial
 
         cos_psi, sin_psi = _get_trig_table(n_samples)
-        ref = np.zeros_like(n)
-        mask = np.abs(nx) > 0.9
-        ref[~mask, 0] = 1.0
-        ref[mask, 1] = 1.0
-        u = np.cross(n, ref)
-        u /= np.linalg.norm(u, axis=1)[:, None]
-        v = np.cross(n, u)
-        v /= np.linalg.norm(v, axis=1)[:, None]
-
+        u, v = _transverse_basis_batch(n)
         ux, uy, uz = u[:, 0], u[:, 1], u[:, 2]
         vx, vy, vz = v[:, 0], v[:, 1], v[:, 2]
         pu = np.column_stack((ux * ux, uy * uy, uz * uz, uy * uz, ux * uz, ux * uy))
@@ -602,25 +637,12 @@ def _evaluate_cpu_vectorized(
                 + suv[pos:end, None] * cs[None, :]
             ) / m2
             vals = -tr / axial[pos:end, None]
-            if mode_id == 1:
-                out[pos:end] = np.min(vals, axis=1)
-            elif mode_id == 2:
-                out[pos:end] = np.max(vals, axis=1)
-            else:
-                out[pos:end] = np.mean(vals, axis=1)
+            out[pos:end] = _reduce_transverse_mode(vals, mode_id)
         return out
 
     # prop_id == 3: directional shear modulus
     cos_psi, sin_psi = _get_trig_table(n_samples)
-    ref = np.zeros_like(n)
-    mask = np.abs(nx) > 0.9
-    ref[~mask, 0] = 1.0
-    ref[mask, 1] = 1.0
-    u = np.cross(n, ref)
-    u /= np.linalg.norm(u, axis=1)[:, None]
-    v = np.cross(n, u)
-    v /= np.linalg.norm(v, axis=1)[:, None]
-
+    u, v = _transverse_basis_batch(n)
     ux, uy, uz = u[:, 0], u[:, 1], u[:, 2]
     vx, vy, vz = v[:, 0], v[:, 1], v[:, 2]
     qu = np.column_stack(
@@ -649,15 +671,10 @@ def _evaluate_cpu_vectorized(
             + gvv[pos:end, None] * s2[None, :]
             + guv[pos:end, None] * cs[None, :]
         ) / m2
-        if np.any(np.abs(eng_shear) <= 1.0e-14):
+        if np.any(~np.isfinite(eng_shear) | (np.abs(eng_shear) <= 1.0e-14)):
             _raise_for_err_flag(3, prop_id)
         vals = 1.0 / eng_shear
-        if mode_id == 1:
-            out[pos:end] = np.min(vals, axis=1)
-        elif mode_id == 2:
-            out[pos:end] = np.max(vals, axis=1)
-        else:
-            out[pos:end] = np.mean(vals, axis=1)
+        out[pos:end] = _reduce_transverse_mode(vals, mode_id)
     return out
 
 
@@ -685,9 +702,6 @@ def evaluate_directional_properties_batch(
     orig_shape = dirs_arr.shape[:-1]
     dirs_2d = np.ascontiguousarray(dirs_arr.reshape(-1, 3), dtype=np.float64)
     n_dirs = dirs_2d.shape[0]
-    if n_dirs == 0:
-        empty = np.empty(orig_shape, dtype=np.float64)
-        return (empty, GPUBackendInfo(backend="cpu", device_name="empty")) if return_backend else empty
 
     prop_key = property_name.strip().lower()
     if prop_key in {"youngs", "e"}:
@@ -710,6 +724,10 @@ def evaluate_directional_properties_batch(
     mode_id = _MODE_CODES[mode_key]
     n_samples = int(transverse_samples)
     cos_psi, sin_psi = _get_trig_table(n_samples)
+
+    if n_dirs == 0:
+        empty = np.empty(orig_shape, dtype=np.float64)
+        return (empty, GPUBackendInfo(backend="cpu", device_name="empty")) if return_backend else empty
 
     pref = resolve_device_preference(device)
     info = get_gpu_backend(device, require_fp64=True)
@@ -766,7 +784,7 @@ def evaluate_directional_properties_batch(
                     cur_batch = max(1024, cur_batch // 2)
             res = out_flat.reshape(orig_shape)
             return (res, info) if return_backend else res
-        except ValueError:
+        except _VALIDATION_ERRORS:
             raise
         except Exception:
             pass
@@ -780,46 +798,47 @@ def evaluate_directional_properties_batch(
         try:
             import pyopencl as cl
 
-            ctx, queue, kern = _get_opencl_kernel(info.platform_index, info.device_index)
+            ctx, queue, kern, dev_lock = _get_opencl_kernel(info.platform_index, info.device_index)
             mf = cl.mem_flags
-            d_S = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=S.ravel())
-            d_cos = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=cos_psi)
-            d_sin = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=sin_psi)
             batch_sz = estimate_vram_batch_size(64, device=device)
             out_flat = np.empty(n_dirs, dtype=np.float64)
             err_host = np.zeros(1, dtype=np.int32)
-            for pos in range(0, n_dirs, batch_sz):
-                end = min(n_dirs, pos + batch_sz)
-                m = end - pos
-                chunk_dirs = np.ascontiguousarray(dirs_2d[pos:end])
-                err_host[0] = 0
-                d_dirs = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=chunk_dirs)
-                d_out = cl.Buffer(ctx, mf.WRITE_ONLY, m * 8)
-                d_err = cl.Buffer(ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=err_host)
-                block = 128
-                gsize = ((m + block - 1) // block) * block
-                kern(
-                    queue,
-                    (gsize,),
-                    (block,),
-                    d_S,
-                    d_dirs,
-                    d_cos,
-                    d_sin,
-                    np.int32(m),
-                    np.int32(prop_id),
-                    np.int32(mode_id),
-                    np.int32(n_samples),
-                    d_out,
-                    d_err,
-                )
-                cl.enqueue_copy(queue, err_host, d_err).wait()
-                if int(err_host[0]) != 0:
-                    _raise_for_err_flag(int(err_host[0]), prop_id)
-                cl.enqueue_copy(queue, out_flat[pos:end], d_out).wait()
+            with dev_lock:
+                d_S = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=S.ravel())
+                d_cos = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=cos_psi)
+                d_sin = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=sin_psi)
+                for pos in range(0, n_dirs, batch_sz):
+                    end = min(n_dirs, pos + batch_sz)
+                    m = end - pos
+                    chunk_dirs = np.ascontiguousarray(dirs_2d[pos:end])
+                    err_host[0] = 0
+                    d_dirs = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=chunk_dirs)
+                    d_out = cl.Buffer(ctx, mf.WRITE_ONLY, m * 8)
+                    d_err = cl.Buffer(ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=err_host)
+                    block = 128
+                    gsize = ((m + block - 1) // block) * block
+                    kern(
+                        queue,
+                        (gsize,),
+                        (block,),
+                        d_S,
+                        d_dirs,
+                        d_cos,
+                        d_sin,
+                        np.int32(m),
+                        np.int32(prop_id),
+                        np.int32(mode_id),
+                        np.int32(n_samples),
+                        d_out,
+                        d_err,
+                    )
+                    cl.enqueue_copy(queue, err_host, d_err).wait()
+                    if int(err_host[0]) != 0:
+                        _raise_for_err_flag(int(err_host[0]), prop_id)
+                    cl.enqueue_copy(queue, out_flat[pos:end], d_out).wait()
             res = out_flat.reshape(orig_shape)
             return (res, info) if return_backend else res
-        except ValueError:
+        except _VALIDATION_ERRORS:
             raise
         except Exception:
             pass

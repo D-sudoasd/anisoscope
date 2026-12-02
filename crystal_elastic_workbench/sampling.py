@@ -278,7 +278,7 @@ def sample_direction_path(
     tick_positions: list[float] = [0.0]
     cumulative = 0.0
 
-    for segment_index, (start, end) in enumerate(zip(vectors[:-1], vectors[1:])):
+    for segment_index, (start, end) in enumerate(zip(vectors[:-1], vectors[1:], strict=True)):
         dot = float(np.clip(np.dot(start, end), -1.0, 1.0))
         segment_length = float(np.arccos(dot))
         fractions = np.linspace(0.0, 1.0, points_per_segment)
