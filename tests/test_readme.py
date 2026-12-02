@@ -16,7 +16,10 @@ def test_readme_documents_merge_gate_relevant_workflows():
     ]
     for section in required_sections:
         assert section in text
-    assert text.startswith("# AnisoScope | The Crystal Elasticity Atlas")
+    h1_headings = [line.strip() for line in text.splitlines() if line.startswith("# ")]
+    assert h1_headings == ["# AnisoScope | The Crystal Elasticity Atlas"]
+    if "assets/readme/hero.png" in text:
+        assert Path("assets/readme/hero.png").is_file()
     assert "python -m anisoscope" in text
     assert ".\\start_anisoscope.bat" in text
     assert "python -m pytest -q" in text
