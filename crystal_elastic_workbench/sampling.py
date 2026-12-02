@@ -8,6 +8,7 @@ from typing import Iterable
 import numpy as np
 
 from crystal_elastic_workbench.core import ElasticTensor, normalize_vector
+from crystal_elastic_workbench.gpu_backend import evaluate_directional_properties_batch
 
 
 _PROPERTY_ALIASES = {
@@ -16,6 +17,8 @@ _PROPERTY_ALIASES = {
     "e": "young",
     "compressibility": "compressibility",
     "beta": "compressibility",
+    "bulk": "bulk",
+    "k": "bulk",
     "shear": "shear",
     "g": "shear",
     "poisson": "poisson",
@@ -123,6 +126,8 @@ def sample_plane(
     plane: str | Iterable[float] = "xy",
     angle_count: int = 361,
     transverse_mode: str = "mean",
+    transverse_samples: int = 72,
+    device: str | None = None,
 ) -> PlaneSlice:
     if angle_count < 3:
         raise ValueError("angle_count must be at least 3.")
@@ -133,16 +138,13 @@ def sample_plane(
     angles = np.linspace(0.0, 360.0, angle_count)
     radians = np.deg2rad(angles)
     directions = np.cos(radians)[:, None] * u + np.sin(radians)[:, None] * v
-    values = np.array(
-        [
-            tensor.directional_property(
-                direction,
-                property_name=property_name,
-                transverse_mode=transverse_mode,
-            )
-            for direction in directions
-        ],
-        dtype=float,
+    values = evaluate_directional_properties_batch(
+        tensor,
+        directions,
+        property_name=property_name,
+        transverse_mode=transverse_mode,
+        transverse_samples=transverse_samples,
+        device=device,
     )
     return PlaneSlice(
         property_name=property_name,
@@ -151,6 +153,7 @@ def sample_plane(
         directions=directions,
         values=values,
         transverse_mode=transverse_mode,
+        transverse_samples=int(transverse_samples),
         plane_normal=plane_normal,
     )
 
@@ -162,6 +165,8 @@ def sample_sphere(
     theta_count: int = 37,
     phi_count: int = 73,
     transverse_mode: str = "mean",
+    transverse_samples: int = 72,
+    device: str | None = None,
 ) -> DirectionalSurface:
     if theta_count < 3:
         raise ValueError("theta_count must be at least 3.")
@@ -178,13 +183,14 @@ def sample_sphere(
     directions[..., 1] = np.sin(theta_grid) * np.sin(phi_grid)
     directions[..., 2] = np.cos(theta_grid)
 
-    values = np.empty(theta_grid.shape, dtype=float)
-    for index in np.ndindex(theta_grid.shape):
-        values[index] = tensor.directional_property(
-            directions[index],
-            property_name=property_name,
-            transverse_mode=transverse_mode,
-        )
+    values = evaluate_directional_properties_batch(
+        tensor,
+        directions,
+        property_name=property_name,
+        transverse_mode=transverse_mode,
+        transverse_samples=transverse_samples,
+        device=device,
+    )
 
     min_index = np.unravel_index(int(np.argmin(values)), values.shape)
     max_index = np.unravel_index(int(np.argmax(values)), values.shape)
@@ -206,6 +212,7 @@ def sample_sphere(
         min_direction=directions[min_index].copy(),
         max_direction=directions[max_index].copy(),
         transverse_mode=transverse_mode,
+        transverse_samples=int(transverse_samples),
     )
 
 
@@ -251,6 +258,8 @@ def sample_direction_path(
     points,
     points_per_segment: int = 41,
     transverse_mode: str = "mean",
+    transverse_samples: int = 72,
+    device: str | None = None,
 ) -> DirectionPath:
     """Sample a piecewise path between user-provided crystallographic directions."""
 
@@ -283,16 +292,13 @@ def sample_direction_path(
         tick_positions.append(cumulative)
 
     directions = np.asarray(sampled_directions, dtype=float)
-    values = np.array(
-        [
-            tensor.directional_property(
-                direction,
-                property_name=property_name,
-                transverse_mode=transverse_mode,
-            )
-            for direction in directions
-        ],
-        dtype=float,
+    values = evaluate_directional_properties_batch(
+        tensor,
+        directions,
+        property_name=property_name,
+        transverse_mode=transverse_mode,
+        transverse_samples=transverse_samples,
+        device=device,
     )
     return DirectionPath(
         property_name=property_name,
@@ -302,6 +308,7 @@ def sample_direction_path(
         tick_positions=tick_positions,
         tick_labels=labels,
         transverse_mode=transverse_mode,
+        transverse_samples=int(transverse_samples),
         path_points=np.asarray(vectors, dtype=float),
         path_labels=tuple(labels),
     )
