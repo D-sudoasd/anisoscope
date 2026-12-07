@@ -24,8 +24,9 @@ import numpy as np
 _DEVICE_OVERRIDE: ContextVar[str | None] = ContextVar("anisoscope_device_override", default=None)
 
 _CPU_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
-_AUTO_TOKENS = frozenset({"", "1", "true", "yes", "on", "auto", "gpu"})
-_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_AUTO_TOKENS = frozenset({"1", "true", "yes", "on", "auto", "gpu"})
+_CUPY_TOKENS = frozenset({"cuda", "cupy"})
+_OPENCL_TOKENS = frozenset({"opencl", "cl"})
 _OPENCL_CACHE_MAX = 8
 _TRIG_CACHE_MAX = 64
 _CACHE_LOCK = threading.RLock()
@@ -66,10 +67,32 @@ class GPUBackendInfo:
     supports_fp64: bool = True
 
 
+def _normalize_device_token(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"Unsupported device specification: {raw!r}. Expected 'auto', 'cpu', 'cupy', or 'opencl'."
+        )
+    token = raw.strip().lower()
+    if not token:
+        raise ValueError("device must be a non-empty string ('auto', 'cpu', 'cupy', or 'opencl').")
+    if token in _CPU_TOKENS:
+        return "cpu"
+    if token in _AUTO_TOKENS:
+        return "auto"
+    if token in _CUPY_TOKENS:
+        return "cupy"
+    if token in _OPENCL_TOKENS:
+        return "opencl"
+    raise ValueError(
+        f"Unsupported device: {raw!r}. Expected 'auto', 'cpu', 'cupy', or 'opencl'."
+    )
+
+
 @contextmanager
 def device_context(device: str | None):
     """Temporarily override compute device selection (``auto``, ``cpu``, ``cupy``, ``opencl``)."""
-    token = _DEVICE_OVERRIDE.set(device)
+    normalized = _normalize_device_token(device) if device is not None else None
+    token = _DEVICE_OVERRIDE.set(normalized)
     try:
         yield
     finally:
@@ -77,26 +100,15 @@ def device_context(device: str | None):
 
 
 def resolve_device_preference(device: str | None = None) -> str:
-    raw = device
-    if raw is None:
-        raw = _DEVICE_OVERRIDE.get()
-    if raw is None:
-        for env_name in ("ANISOSCOPE_DEVICE", "CRYSTAL_ELASTIC_DEVICE", "SYNRAD_GPU"):
-            val = os.environ.get(env_name)
-            if val is not None and val.strip():
-                raw = val
-                break
-    if raw is None:
-        return "auto"
-    token = str(raw).strip().lower()
-    if token in _CPU_TOKENS:
-        return "cpu"
-    if token in _AUTO_TOKENS:
-        return "auto"
-    if token in {"cuda", "cupy"}:
-        return "cupy"
-    if token in {"opencl", "cl"}:
-        return "opencl"
+    if device is not None:
+        return _normalize_device_token(device)
+    override = _DEVICE_OVERRIDE.get()
+    if override is not None:
+        return _normalize_device_token(override)
+    for env_name in ("ANISOSCOPE_DEVICE", "CRYSTAL_ELASTIC_DEVICE", "SYNRAD_GPU"):
+        val = os.environ.get(env_name)
+        if val is not None and val.strip():
+            return _normalize_device_token(val)
     return "auto"
 
 
@@ -722,23 +734,26 @@ def evaluate_directional_properties_batch(
     if mode_key not in _MODE_CODES:
         raise ValueError("transverse_mode must be 'min', 'max', or 'mean'.")
     mode_id = _MODE_CODES[mode_key]
+    if isinstance(transverse_samples, bool) or not isinstance(transverse_samples, (int, np.integer)):
+        raise ValueError("transverse_samples must be at least 1.")
     n_samples = int(transverse_samples)
     cos_psi, sin_psi = _get_trig_table(n_samples)
+    pref = resolve_device_preference(device)
 
     if n_dirs == 0:
         empty = np.empty(orig_shape, dtype=np.float64)
         return (empty, GPUBackendInfo(backend="cpu", device_name="empty")) if return_backend else empty
 
-    pref = resolve_device_preference(device)
     info = get_gpu_backend(device, require_fp64=True)
     # In 'auto' mode, avoid PCIe launch overhead on tiny (< 256) test slices;
     # default 37x73 (= 2,701) and denser spherical meshes always run on RTX GPU.
     use_gpu = info.backend != "cpu" and (n_dirs >= 256 or pref in {"cupy", "opencl"})
 
     if use_gpu and info.backend == "cupy":
-        try:
-            import cupy as cp
+        import cupy as cp
 
+        oom_types: tuple[type[BaseException], ...] = (MemoryError, cp.cuda.memory.OutOfMemoryError)
+        try:
             kern = _get_cupy_kernel()
             g_S = cp.asarray(S.ravel())
             g_cos = cp.asarray(cos_psi)
@@ -777,17 +792,24 @@ def evaluate_directional_properties_batch(
                         _raise_for_err_flag(err_val, prop_id)
                     out_flat[pos:end] = cp.asnumpy(g_out)
                     pos = end
-                except cp.cuda.memory.OutOfMemoryError:
+                except oom_types:
                     cp.get_default_memory_pool().free_all_blocks()
                     if cur_batch <= 1024:
                         raise
                     cur_batch = max(1024, cur_batch // 2)
             res = out_flat.reshape(orig_shape)
             return (res, info) if return_backend else res
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        except oom_types as exc:
+            cp.get_default_memory_pool().free_all_blocks()
+            warnings.warn(
+                f"CuPy GPU out of memory ({exc}); falling back to next available backend.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            if pref == "auto":
+                cl_sel = select_opencl_device(require_fp64=True)
+                if cl_sel is not None:
+                    info = cl_sel[2]
 
     if (
         use_gpu
@@ -795,9 +817,18 @@ def evaluate_directional_properties_batch(
         and info.platform_index is not None
         and info.device_index is not None
     ):
-        try:
-            import pyopencl as cl
+        import pyopencl as cl
 
+        def _is_opencl_oom(err: BaseException) -> bool:
+            if isinstance(err, (MemoryError, cl.MemoryError)):
+                return True
+            msg = str(err).upper()
+            return any(
+                tok in msg
+                for tok in ("OUT_OF_RESOURCES", "OUT_OF_HOST_MEMORY", "MEM_OBJECT_ALLOCATION_FAILURE")
+            )
+
+        try:
             ctx, queue, kern, dev_lock = _get_opencl_kernel(info.platform_index, info.device_index)
             mf = cl.mem_flags
             batch_sz = estimate_vram_batch_size(64, device=device)
@@ -807,41 +838,55 @@ def evaluate_directional_properties_batch(
                 d_S = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=S.ravel())
                 d_cos = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=cos_psi)
                 d_sin = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=sin_psi)
-                for pos in range(0, n_dirs, batch_sz):
-                    end = min(n_dirs, pos + batch_sz)
+                pos = 0
+                cur_batch = min(n_dirs, batch_sz)
+                while pos < n_dirs:
+                    end = min(n_dirs, pos + cur_batch)
                     m = end - pos
-                    chunk_dirs = np.ascontiguousarray(dirs_2d[pos:end])
-                    err_host[0] = 0
-                    d_dirs = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=chunk_dirs)
-                    d_out = cl.Buffer(ctx, mf.WRITE_ONLY, m * 8)
-                    d_err = cl.Buffer(ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=err_host)
-                    block = 128
-                    gsize = ((m + block - 1) // block) * block
-                    kern(
-                        queue,
-                        (gsize,),
-                        (block,),
-                        d_S,
-                        d_dirs,
-                        d_cos,
-                        d_sin,
-                        np.int32(m),
-                        np.int32(prop_id),
-                        np.int32(mode_id),
-                        np.int32(n_samples),
-                        d_out,
-                        d_err,
-                    )
-                    cl.enqueue_copy(queue, err_host, d_err).wait()
-                    if int(err_host[0]) != 0:
-                        _raise_for_err_flag(int(err_host[0]), prop_id)
-                    cl.enqueue_copy(queue, out_flat[pos:end], d_out).wait()
+                    try:
+                        chunk_dirs = np.ascontiguousarray(dirs_2d[pos:end])
+                        err_host[0] = 0
+                        d_dirs = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=chunk_dirs)
+                        d_out = cl.Buffer(ctx, mf.WRITE_ONLY, m * 8)
+                        d_err = cl.Buffer(ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=err_host)
+                        block = 128
+                        gsize = ((m + block - 1) // block) * block
+                        kern(
+                            queue,
+                            (gsize,),
+                            (block,),
+                            d_S,
+                            d_dirs,
+                            d_cos,
+                            d_sin,
+                            np.int32(m),
+                            np.int32(prop_id),
+                            np.int32(mode_id),
+                            np.int32(n_samples),
+                            d_out,
+                            d_err,
+                        )
+                        cl.enqueue_copy(queue, err_host, d_err).wait()
+                        if int(err_host[0]) != 0:
+                            _raise_for_err_flag(int(err_host[0]), prop_id)
+                        cl.enqueue_copy(queue, out_flat[pos:end], d_out).wait()
+                        pos = end
+                    except Exception as exc:
+                        if not _is_opencl_oom(exc):
+                            raise
+                        if cur_batch <= 1024:
+                            raise
+                        cur_batch = max(1024, cur_batch // 2)
             res = out_flat.reshape(orig_shape)
             return (res, info) if return_backend else res
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if not _is_opencl_oom(exc):
+                raise
+            warnings.warn(
+                f"OpenCL GPU out of memory ({exc}); falling back to CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     cpu_info = GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
     res_cpu = _evaluate_cpu_vectorized(S, dirs_2d, prop_id, mode_id, n_samples).reshape(orig_shape)

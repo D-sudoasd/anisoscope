@@ -302,3 +302,211 @@ def test_multithreaded_gpu_opencl_and_cupy_concurrency():
             outputs = list(pool.map(_run_one, [(i, dev) for i in range(16)]))
         for prop, vals in outputs:
             assert np.allclose(vals, refs[prop], rtol=1e-12, atol=1e-13)
+
+
+def test_device_validation_rejects_empty_whitespace_and_invalid_tokens(monkeypatch):
+    tensor = ElasticTensor(_anisotropic_triclinic_stiffness(), crystal_system="triclinic")
+    dirs = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+
+    for bad in ("", "   ", "\t\n", "bogus", "rocm", "cuda:9", 123, False):
+        with pytest.raises(ValueError):
+            resolve_device_preference(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            get_gpu_backend(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            with device_context(bad):  # type: ignore[arg-type]
+                pass
+        with pytest.raises(ValueError):
+            evaluate_directional_properties_batch(tensor, dirs, property_name="young", device=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            evaluate_directional_properties_batch(
+                tensor, np.empty((0, 3), dtype=np.float64), property_name="young", device=bad  # type: ignore[arg-type]
+            )
+
+    with pytest.raises(ValueError):
+        sample_plane(tensor, device=" ")
+    with pytest.raises(ValueError):
+        sample_sphere(tensor, theta_count=5, phi_count=7, device="invalid_dev")
+    with pytest.raises(ValueError):
+        sample_direction_path(tensor, points=[[1, 0, 0], [0, 1, 0]], device="")
+
+    # Empty env var is skipped in favor of fallback env var, while invalid env var raises ValueError
+    monkeypatch.setenv("ANISOSCOPE_DEVICE", "   ")
+    monkeypatch.setenv("CRYSTAL_ELASTIC_DEVICE", "")
+    monkeypatch.setenv("SYNRAD_GPU", "0")
+    assert resolve_device_preference() == "cpu"
+
+    monkeypatch.setenv("ANISOSCOPE_DEVICE", "invalid_env_token")
+    with pytest.raises(ValueError, match="Unsupported device"):
+        resolve_device_preference()
+
+    # Boolean / non-integer transverse_samples rejected
+    for bad_samples in (True, False, 1.5, 0):
+        with pytest.raises(ValueError, match="transverse_samples"):
+            evaluate_directional_properties_batch(
+                tensor, dirs, property_name="shear", transverse_samples=bad_samples  # type: ignore[arg-type]
+            )
+
+
+def test_non_oom_gpu_errors_propagate_and_oom_warns_before_fallback(monkeypatch):
+    from crystal_elastic_workbench import gpu_backend as gb
+
+    tensor = ElasticTensor(_anisotropic_triclinic_stiffness(), crystal_system="triclinic")
+    rng = np.random.default_rng(7)
+    dirs = rng.normal(size=(300, 3))
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    cpu_ref = evaluate_directional_properties_batch(tensor, dirs, property_name="young", device="cpu")
+
+    # 1. Fake CuPy backend: non-OOM RuntimeError must propagate (not swallowed)
+    class _FakeOOM(MemoryError):
+        pass
+
+    class _FakeCuPyArray:
+        def __init__(self, arr):
+            self.arr = np.asarray(arr)
+
+        def get(self):
+            return self.arr
+
+    class _FakeMemPool:
+        def free_all_blocks(self):
+            return None
+
+    def _make_fake_cupy(mode: str):
+        calls = {"n": 0}
+
+        def _kernel(_grid, _block, args):
+            calls["n"] += 1
+            if mode == "runtime_err":
+                raise RuntimeError("synthetic cupy runtime failure")
+            if mode == "oom_once" and calls["n"] == 1:
+                raise _FakeOOM("transient cupy oom")
+            if mode == "oom_always":
+                raise _FakeOOM("persistent cupy oom")
+            # Fill out_vals using CPU reference
+            m = int(args[4])
+            out_holder = args[8]
+            out_holder.arr[:m] = cpu_ref[:m]
+
+        fake_cp = SimpleNamespace(
+            float64=np.float64,
+            int32=np.int32,
+            cuda=SimpleNamespace(
+                memory=SimpleNamespace(OutOfMemoryError=_FakeOOM),
+                runtime=SimpleNamespace(
+                    getDeviceCount=lambda: 1,
+                    getDevice=lambda: 0,
+                    getDeviceProperties=lambda _i: {"name": b"Fake RTX", "multiProcessorCount": 36},
+                    memGetInfo=lambda: (8 * 1024**3, 16 * 1024**3),
+                ),
+            ),
+            get_default_memory_pool=lambda: _FakeMemPool(),
+            asarray=lambda a: _FakeCuPyArray(np.array(a, copy=True)),
+            empty=lambda shape, dtype=np.float64: _FakeCuPyArray(np.empty(shape, dtype=dtype)),
+            zeros=lambda shape, dtype=np.int32: _FakeCuPyArray(np.zeros(shape, dtype=dtype)),
+            asnumpy=lambda a: np.asarray(a.arr),
+        )
+        return fake_cp, _kernel
+
+    fake_cp_err, fake_kern_err = _make_fake_cupy("runtime_err")
+    monkeypatch.setitem(sys.modules, "cupy", fake_cp_err)
+    monkeypatch.setattr(gb, "_get_cupy_kernel", lambda: fake_kern_err)
+    for dev in ("cupy", "auto"):
+        with pytest.raises(RuntimeError, match="synthetic cupy runtime failure"):
+            evaluate_directional_properties_batch(tensor, dirs, property_name="young", device=dev)
+
+    # Persistent OOM warns and falls back cleanly to CPU
+    fake_cp_oom, fake_kern_oom = _make_fake_cupy("oom_always")
+    monkeypatch.setitem(sys.modules, "cupy", fake_cp_oom)
+    monkeypatch.setattr(gb, "_get_cupy_kernel", lambda: fake_kern_oom)
+    monkeypatch.setattr(gb, "select_opencl_device", lambda **_kw: None)
+    with pytest.warns(RuntimeWarning, match="out of memory"):
+        res_fallback = evaluate_directional_properties_batch(tensor, dirs, property_name="young", device="auto")
+    assert np.allclose(res_fallback, cpu_ref, rtol=1e-12, atol=1e-13)
+
+    # 2. Fake OpenCL backend: non-OOM RuntimeError must propagate
+    class _FakeCLMemoryError(MemoryError):
+        pass
+
+    def _fake_cl_kernel(mode: str):
+        def _kern(_queue, _gsize, _lsize, *args):
+            if mode == "runtime_err":
+                raise RuntimeError("synthetic opencl runtime failure")
+            if mode == "oom_always":
+                raise _FakeCLMemoryError("persistent opencl oom")
+
+        fake_cl = SimpleNamespace(
+            MemoryError=_FakeCLMemoryError,
+            mem_flags=SimpleNamespace(READ_ONLY=1, WRITE_ONLY=2, READ_WRITE=4, COPY_HOST_PTR=8),
+            Buffer=lambda _ctx, _flags, size_or_buf=None, hostbuf=None: (
+                np.empty(int(size_or_buf) // 8, dtype=np.float64)
+                if hostbuf is None
+                else np.array(hostbuf, copy=True)
+            ),
+            enqueue_copy=lambda _q, dst, src: SimpleNamespace(wait=lambda: np.copyto(dst, src)),
+        )
+        return fake_cl, _kern
+
+    fake_cl_err, fake_cl_kern = _fake_cl_kernel("runtime_err")
+    monkeypatch.setitem(sys.modules, "pyopencl", fake_cl_err)
+    monkeypatch.setattr(
+        gb,
+        "select_opencl_device",
+        lambda **_kw: (
+            0,
+            0,
+            gb.GPUBackendInfo(
+                backend="opencl",
+                device_name="Fake OpenCL RTX",
+                platform_index=0,
+                device_index=0,
+                vram_total_bytes=16 * 1024**3,
+                vram_free_bytes=8 * 1024**3,
+                supports_fp64=True,
+            ),
+        ),
+    )
+    monkeypatch.setattr(gb, "_get_opencl_kernel", lambda _p, _d: (object(), object(), fake_cl_kern, gb._CACHE_LOCK))
+    with pytest.raises(RuntimeError, match="synthetic opencl runtime failure"):
+        evaluate_directional_properties_batch(tensor, dirs, property_name="young", device="opencl")
+
+    fake_cl_oom, fake_cl_oom_kern = _fake_cl_kernel("oom_always")
+    monkeypatch.setitem(sys.modules, "pyopencl", fake_cl_oom)
+    monkeypatch.setattr(gb, "_get_opencl_kernel", lambda _p, _d: (object(), object(), fake_cl_oom_kern, gb._CACHE_LOCK))
+    with pytest.warns(RuntimeWarning, match="OpenCL GPU out of memory"):
+        res_cl_fallback = evaluate_directional_properties_batch(
+            tensor, dirs, property_name="young", device="opencl"
+        )
+    assert np.allclose(res_cl_fallback, cpu_ref, rtol=1e-12, atol=1e-13)
+
+
+def test_cpu_mode_loads_zero_gpu_modules_in_fresh_subprocess():
+    import os
+    import subprocess
+
+    env = os.environ.copy()
+    env["SYNRAD_GPU"] = "0"
+    code = (
+        "import sys; "
+        "from crystal_elastic_workbench.core import ElasticTensor; "
+        "from crystal_elastic_workbench.sampling import sample_sphere; "
+        "from crystal_elastic_workbench.gpu_backend import get_gpu_backend; "
+        "import numpy as np; "
+        "info = get_gpu_backend(); "
+        "assert info.backend == 'cpu', info; "
+        "t = ElasticTensor(np.diag([220.0, 220.0, 220.0, 60.0, 60.0, 60.0]) + "
+        "np.array([[0,100,100,0,0,0],[100,0,100,0,0,0],[100,100,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0]])); "
+        "s = sample_sphere(t, property_name='young', theta_count=19, phi_count=37); "
+        "assert s.values.shape == (19, 37); "
+        "assert 'cupy' not in sys.modules and 'pyopencl' not in sys.modules, list(sys.modules)"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=os.getcwd(),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
